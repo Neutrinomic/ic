@@ -6,7 +6,7 @@ use pocket_ic::PocketIc;
 use pocket_ic::common::rest::CanisterIdRange as RawCanisterIdRange;
 use reqwest::Url;
 use std::path::PathBuf;
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 use tempfile::NamedTempFile;
 
@@ -75,6 +75,20 @@ pub fn start_server_helper(
 pub fn start_server() -> Url {
     let test_driver_pid = std::process::id();
     start_server_helper(Some(test_driver_pid), None, false, false).0
+}
+
+// this function is not used by all integration test suites => dead code allowed
+#[allow(dead_code)]
+pub fn start_stdio_server() -> Child {
+    let bin_path = std::env::var_os("POCKET_IC_BIN").expect("Missing PocketIC binary");
+    let mut cmd = Command::new(PathBuf::from(bin_path));
+    cmd.arg("--stdio");
+    // use a long TTL of 5 mins so that the server doesn't die during slower tests
+    cmd.arg("--ttl").arg("300");
+    cmd.stdin(Stdio::piped());
+    cmd.stdout(Stdio::piped());
+    cmd.spawn()
+        .expect("Failed to start PocketIC binary in stdio mode")
 }
 
 // this function is not used by all integration test suites => dead code allowed

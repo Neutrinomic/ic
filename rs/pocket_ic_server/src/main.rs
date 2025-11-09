@@ -9,6 +9,7 @@ use aide::{
 use async_trait::async_trait;
 use axum::{
     Extension, Json,
+    body::Body as AxumBody,
     extract::{DefaultBodyLimit, Path, State},
     http,
     http::{HeaderMap, StatusCode},
@@ -17,6 +18,9 @@ use axum::{
 };
 use axum_server::Handle;
 use clap::Parser;
+use http_body_util::BodyExt;
+use hyper::{body::Incoming, server::conn::http1, service::service_fn};
+use hyper_util::rt::TokioIo;
 use ic_canister_sandbox_backend_lib::{
     RUN_AS_CANISTER_SANDBOX_FLAG, RUN_AS_COMPILER_SANDBOX_FLAG, RUN_AS_SANDBOX_LAUNCHER_FLAG,
     canister_sandbox_main, compiler_sandbox::compiler_sandbox_main,
@@ -30,21 +34,28 @@ use pocket_ic::common::rest::{BinaryBlob, BlobCompression, BlobId, RawVerifyCani
 use pocket_ic_server::BlobStore;
 use pocket_ic_server::state_api::routes::{handler_prune_graph, handler_read_graph};
 use pocket_ic_server::state_api::{
-    routes::{AppState, RouterExt, http_gateway_routes, instances_routes, status},
+    routes::{
+        AppState, RouterExt, http_gateway_routes, instances_routes, set_global_app_state, status,
+    },
     state::{ApiState, PocketIcApiStateBuilder},
 };
 use std::cmp::max;
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::fs::File;
 use std::io::Write;
 use std::io::{self, Error};
 use std::path::PathBuf;
+use std::pin::Pin;
+use std::process;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::runtime::Runtime;
-use tokio::sync::RwLock;
-use tokio::sync::mpsc::channel;
+use tokio::sync::{Notify, RwLock, mpsc::channel};
+use tower::ServiceExt;
 use tower_http::trace::TraceLayer;
 use tracing::{debug, error, info};
 use tracing_appender::non_blocking::WorkerGuard;
@@ -56,6 +67,26 @@ const TTL_SEC: u64 = 60;
 const DEFAULT_LOG_LEVELS: &str = "pocket_ic_server=info,tower_http=info,axum::rejection=trace";
 const LOG_DIR_PATH_ENV_NAME: &str = "POCKET_IC_LOG_DIR";
 const LOG_DIR_LEVELS_ENV_NAME: &str = "POCKET_IC_LOG_DIR_LEVELS";
+
+enum ServerRunner {
+    Tcp { listener: std::net::TcpListener },
+    Stdio { notify: Arc<Notify> },
+}
+
+#[derive(Clone)]
+enum ServerShutdownHandle {
+    Network(axum_server::Handle),
+    Stdio(Arc<Notify>),
+}
+
+impl ServerShutdownHandle {
+    fn shutdown(&self) {
+        match self {
+            ServerShutdownHandle::Network(handle) => handle.shutdown(),
+            ServerShutdownHandle::Stdio(notify) => notify.notify_waiters(),
+        }
+    }
+}
 
 #[derive(Parser)]
 #[clap(name = "pocket-ic-server")]
@@ -76,6 +107,9 @@ struct Args {
     /// The time-to-live of the PocketIC server in seconds
     #[clap(long, default_value_t = TTL_SEC)]
     ttl: u64,
+    /// Serve the PocketIC API over stdin/stdout instead of binding a TCP port.
+    #[clap(long)]
+    stdio: bool,
 }
 
 /// Get the path of the current running binary.
@@ -173,7 +207,14 @@ fn main() {
 async fn start(runtime: Arc<Runtime>) {
     let args = Args::parse();
 
-    let port_file = if let Some(ref port_file_path) = args.port_file {
+    if args.stdio {
+        if args.ip_addr.is_some() || args.port != 0 || args.port_file.is_some() {
+            eprintln!("--stdio cannot be combined with --ip-addr, --port, or --port-file");
+            process::exit(1);
+        }
+    }
+
+    let port_file = if let (false, Some(port_file_path)) = (args.stdio, &args.port_file) {
         match create_file(port_file_path) {
             Ok(f) => Some(f),
             Err(_) => {
@@ -187,16 +228,28 @@ async fn start(runtime: Arc<Runtime>) {
 
     let _guard = setup_tracing(args.log_levels);
 
-    let ip_addr = args.ip_addr.unwrap_or("127.0.0.1".to_string());
-    let addr = format!("{}:{}", ip_addr, args.port);
-    let listener = std::net::TcpListener::bind(addr.clone())
-        .unwrap_or_else(|_| panic!("Failed to bind PocketIC server to address {addr}"));
-    let real_port = listener.local_addr().unwrap().port();
+    let (server_runner, real_port) = if args.stdio {
+        (
+            ServerRunner::Stdio {
+                notify: Arc::new(Notify::new()),
+            },
+            None,
+        )
+    } else {
+        let ip_addr = args.ip_addr.unwrap_or_else(|| "127.0.0.1".to_string());
+        let addr = format!("{}:{}", ip_addr, args.port);
+        let listener = std::net::TcpListener::bind(addr.clone())
+            .unwrap_or_else(|_| panic!("Failed to bind PocketIC server to address {addr}"));
+        let real_port = listener.local_addr().unwrap().port();
+        (ServerRunner::Tcp { listener }, Some(real_port))
+    };
 
     // The shared, mutable state of the PocketIC process.
-    let api_state = PocketIcApiStateBuilder::default()
-        .with_port(real_port)
-        .build();
+    let mut api_builder = PocketIcApiStateBuilder::default();
+    if let Some(port) = real_port {
+        api_builder = api_builder.with_port(port);
+    }
+    let api_state = api_builder.build();
     // A time-to-live mechanism: Requests bump this value, and the server
     // gracefully shuts down when the value wasn't bumped for a while.
     let min_alive_until = Arc::new(AtomicU64::new(
@@ -212,8 +265,9 @@ async fn start(runtime: Arc<Runtime>) {
         runtime,
         blob_store: Arc::new(InMemoryBlobStore::new()),
     };
+    set_global_app_state(app_state.clone());
 
-    let router = ApiRouter::new()
+    let router = ApiRouter::<()>::new()
         //
         // Serve OpenAPI documentation.
         .route("/api.json", get(serve_api))
@@ -240,16 +294,15 @@ async fn start(runtime: Arc<Runtime>) {
         )
         //
         // All instance routes.
-        .nest("/instances", instances_routes::<AppState>())
+        .nest("/instances", instances_routes::<()>())
         // All HTTP gateway routes.
-        .nest("/http_gateway", http_gateway_routes::<AppState>())
+        .nest("/http_gateway", http_gateway_routes::<()>())
         .fallback(|| async { (StatusCode::NOT_FOUND, "") })
         .layer(DefaultBodyLimit::disable())
         .route_layer(middleware::from_fn_with_state(
             app_state.clone(),
             bump_last_request_timestamp,
-        ))
-        .with_state(app_state.clone());
+        ));
 
     let mut api = OpenApi {
         info: Info {
@@ -266,15 +319,26 @@ async fn start(runtime: Arc<Runtime>) {
         .layer(Extension(api))
         // For examples on how to customize the logging spans:
         // https://github.com/tokio-rs/axum/blob/main/examples/tracing-aka-logging/src/main.rs#L45
-        .layer(TraceLayer::new_for_http())
-        .into_make_service();
+        .layer(TraceLayer::new_for_http());
+
+    let make_service = router.clone().into_make_service();
+    let router_service = make_service.clone();
+    let stdio_router = router.clone();
 
     let handle = Handle::new();
-    let shutdown_handle = handle.clone();
+    let shutdown_handle = match &server_runner {
+        ServerRunner::Tcp { .. } => ServerShutdownHandle::Network(handle.clone()),
+        ServerRunner::Stdio { notify } => ServerShutdownHandle::Stdio(notify.clone()),
+    };
+    let listening_handle = match &server_runner {
+        ServerRunner::Tcp { .. } => Some(handle.clone()),
+        ServerRunner::Stdio { .. } => None,
+    };
     let axum_handle = handle.clone();
     let port_file_path = args.port_file.clone();
     let app_state_clone = app_state.clone();
     // This is a safeguard against orphaning this child process.
+    let ttl_shutdown = shutdown_handle.clone();
     tokio::spawn(async move {
         loop {
             let pending_requests = app_state.pending_requests.load(Ordering::SeqCst);
@@ -289,15 +353,15 @@ async fn start(runtime: Arc<Runtime>) {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
 
-        terminate(app_state, shutdown_handle, port_file_path).await;
+        terminate(app_state, ttl_shutdown, port_file_path).await;
     });
     // Register a signal handler.
     let (tx, mut rx) = channel(1);
-    let shutdown_handle = handle.clone();
+    let signal_shutdown = shutdown_handle.clone();
     let port_file_path = args.port_file.clone();
     tokio::spawn(async move {
         if let Some(()) = rx.recv().await {
-            terminate(app_state_clone, shutdown_handle, port_file_path).await;
+            terminate(app_state_clone, signal_shutdown, port_file_path).await;
         }
     });
     ctrlc::set_handler(move || {
@@ -306,30 +370,45 @@ async fn start(runtime: Arc<Runtime>) {
     })
     .expect("Error setting Ctrl-C handler");
 
-    let main_task = tokio::spawn(async move {
-        axum_server::from_tcp(listener)
-            .handle(axum_handle)
-            .serve(router)
-            .await
-            .unwrap();
-    });
+    let main_task = match server_runner {
+        ServerRunner::Tcp { listener } => {
+            let service = router_service.clone();
+            let axum_handle = axum_handle.clone();
+            tokio::spawn(async move {
+                axum_server::from_tcp(listener)
+                    .handle(axum_handle)
+                    .serve(service)
+                    .await
+                    .unwrap();
+            })
+        }
+        ServerRunner::Stdio { notify } => {
+            let router = stdio_router.clone();
+            tokio::spawn(async move { serve_stdio(router, notify).await.unwrap() })
+        }
+    };
 
     // Wait until the PocketIC server starts listening.
-    while handle.listening().await.is_none() {}
+    if let Some(handle) = listening_handle {
+        while handle.listening().await.is_none() {}
+    }
 
-    if let Some(mut port_file) = port_file {
-        let _ = port_file.write_all(format!("{real_port}\n").as_bytes());
+    if let (Some(mut port_file), Some(port)) = (port_file, real_port) {
+        let _ = port_file.write_all(format!("{port}\n").as_bytes());
         let _ = port_file.flush();
     }
 
-    info!("The PocketIC server is listening on port {}", real_port);
+    match real_port {
+        Some(port) => info!("The PocketIC server is listening on port {}", port),
+        None => info!("The PocketIC server is serving requests over stdio"),
+    }
 
     main_task.await.unwrap();
 }
 
 async fn terminate(
     app_state: AppState,
-    shutdown_handle: axum_server::Handle,
+    shutdown_handle: ServerShutdownHandle,
     port_file_path: Option<PathBuf>,
 ) {
     debug!("The PocketIC server will terminate");
@@ -343,6 +422,76 @@ async fn terminate(
     }
 
     shutdown_handle.shutdown();
+}
+
+async fn serve_stdio(router: axum::Router<()>, notify: Arc<Notify>) -> Result<(), hyper::Error> {
+    let service = service_fn(move |req: http::Request<Incoming>| {
+        let router = router.clone();
+        async move {
+            let (parts, body) = req.into_parts();
+            let axum_body = AxumBody::from_stream(body.into_data_stream());
+            let req = http::Request::from_parts(parts, axum_body);
+            let response = router
+                .clone()
+                .oneshot(req)
+                .await
+                .map_err(|err| match err {})?;
+            Ok::<_, Infallible>(response)
+        }
+    });
+
+    let connection = http1::Builder::new().serve_connection(TokioIo::new(StdioIo::new()), service);
+    tokio::pin!(connection);
+
+    tokio::select! {
+        res = &mut connection => res,
+        _ = notify.notified() => {
+            connection.as_mut().graceful_shutdown();
+            connection.await
+        }
+    }
+}
+
+struct StdioIo {
+    stdin: tokio::io::Stdin,
+    stdout: tokio::io::Stdout,
+}
+
+impl StdioIo {
+    fn new() -> Self {
+        Self {
+            stdin: tokio::io::stdin(),
+            stdout: tokio::io::stdout(),
+        }
+    }
+}
+
+impl AsyncRead for StdioIo {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stdin).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for StdioIo {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stdout).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stdout).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stdout).poll_shutdown(cx)
+    }
 }
 
 async fn serve_api(Extension(api): Extension<OpenApi>) -> impl IntoApiResponse {

@@ -25,7 +25,7 @@ use aide::{
 use axum::{
     Json,
     body::{Body, Bytes},
-    extract::{self, Path, Request, State},
+    extract::{self, FromRef, Path, Request, State},
     http::{self, HeaderMap, HeaderName, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -53,6 +53,7 @@ use std::{
     collections::BTreeMap,
     fs::File,
     sync::Arc,
+    sync::OnceLock,
     sync::atomic::AtomicU64,
     time::{Duration, SystemTime},
 };
@@ -92,6 +93,21 @@ pub struct AppState {
     pub min_alive_until: Arc<AtomicU64>,
     pub runtime: Arc<Runtime>,
     pub blob_store: Arc<dyn BlobStore>,
+}
+
+static GLOBAL_APP_STATE: OnceLock<AppState> = OnceLock::new();
+
+pub fn set_global_app_state(state: AppState) {
+    let _ = GLOBAL_APP_STATE.set(state);
+}
+
+impl FromRef<()> for AppState {
+    fn from_ref(_: &()) -> Self {
+        GLOBAL_APP_STATE
+            .get()
+            .expect("Global AppState not initialized")
+            .clone()
+    }
 }
 
 pub fn instance_read_routes<S>() -> ApiRouter<S>

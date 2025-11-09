@@ -1,5 +1,5 @@
 #![allow(deprecated)]
-use crate::common::{send_signal_to_pic, start_server, start_server_helper};
+use crate::common::{send_signal_to_pic, start_server, start_server_helper, start_stdio_server};
 use candid::{Encode, Principal};
 use ic_agent::agent::CallResponse;
 use ic_cdk::api::management_canister::main::CanisterIdRecord;
@@ -13,7 +13,7 @@ use pocket_ic::{PocketIc, PocketIcBuilder, PocketIcState, update_candid};
 use reqwest::StatusCode;
 use reqwest::blocking::Client;
 use slog::Level;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
@@ -114,6 +114,46 @@ fn test_status() {
 
     let response = client.get(url.join("status/").unwrap()).send().unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[test]
+fn test_stdio_status() {
+    if std::env::var_os("POCKET_IC_BIN").is_none() {
+        eprintln!("POCKET_IC_BIN not set; skipping stdio test");
+        return;
+    }
+
+    let mut child = start_stdio_server();
+    let mut child_stdin = child.stdin.take().expect("missing stdin handle");
+    let stdout = child.stdout.take().expect("missing stdout handle");
+    let mut reader = BufReader::new(stdout);
+
+    write!(
+        child_stdin,
+        "GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    )
+    .unwrap();
+    child_stdin.flush().unwrap();
+
+    let mut status_line = String::new();
+    reader.read_line(&mut status_line).unwrap();
+    assert!(
+        status_line.to_ascii_uppercase().contains("200"),
+        "unexpected status line: {status_line:?}"
+    );
+
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        if line == "\r\n" || line.is_empty() {
+            break;
+        }
+    }
+
+    drop(child_stdin);
+    drop(reader);
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 #[test]

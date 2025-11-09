@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   This endpoint should be called after successfully reading the result using the GET endpoint `/read_graph/<state_label>/<op_id>`.
   The `state_label` and `op_id` are returned by `ApiResponse::Started {state_label, op_id}`.
 - New ICP features `bitcoin` and `canister_migration` can be specified in the optional field `icp_features` in the argument of the endpoint `/instances/`.
+- New CLI flag `--stdio` serves the PocketIC HTTP API over stdin/stdout without binding a TCP port (HTTP gateways remain unavailable).
 
 
 
