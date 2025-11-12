@@ -2,10 +2,10 @@
 //! The types in this module are used to serialize and deserialize data
 //! from and to JSON, and are used by both crates.
 
-use crate::RejectResponse;
+use crate::{RejectResponse, transport::TransportResponse};
 use candid::Principal;
 use hex;
-use reqwest::Response;
+use http::StatusCode;
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -217,10 +217,10 @@ pub enum ApiResponse<T> {
 }
 
 impl<T: DeserializeOwned> ApiResponse<T> {
-    pub async fn from_response(resp: Response) -> Self {
+    pub(crate) fn from_response(resp: &TransportResponse) -> Self {
         match resp.status() {
-            reqwest::StatusCode::OK => {
-                let result = resp.json::<T>().await;
+            StatusCode::OK => {
+                let result = resp.json::<T>();
                 match result {
                     Ok(t) => ApiResponse::Success(t),
                     Err(e) => ApiResponse::Error {
@@ -228,8 +228,8 @@ impl<T: DeserializeOwned> ApiResponse<T> {
                     },
                 }
             }
-            reqwest::StatusCode::ACCEPTED => {
-                let result = resp.json::<StartedOrBusyResponse>().await;
+            StatusCode::ACCEPTED => {
+                let result = resp.json::<StartedOrBusyResponse>();
                 match result {
                     Ok(StartedOrBusyResponse { state_label, op_id }) => {
                         ApiResponse::Started { state_label, op_id }
@@ -239,8 +239,8 @@ impl<T: DeserializeOwned> ApiResponse<T> {
                     },
                 }
             }
-            reqwest::StatusCode::CONFLICT => {
-                let result = resp.json::<StartedOrBusyResponse>().await;
+            StatusCode::CONFLICT => {
+                let result = resp.json::<StartedOrBusyResponse>();
                 match result {
                     Ok(StartedOrBusyResponse { state_label, op_id }) => {
                         ApiResponse::Busy { state_label, op_id }
@@ -251,7 +251,7 @@ impl<T: DeserializeOwned> ApiResponse<T> {
                 }
             }
             _ => {
-                let result = resp.json::<ApiError>().await;
+                let result = resp.json::<ApiError>();
                 match result {
                     Ok(e) => ApiResponse::Error { message: e.message },
                     Err(e) => ApiResponse::Error {

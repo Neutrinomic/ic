@@ -20,11 +20,17 @@ authors.workspace = true
 edition.workspace = true
 
 [dependencies]
+async-trait = { workspace = true }
 backoff = { workspace = true }
 base64 = { workspace = true }
+bytes = { workspace = true }
 candid = { workspace = true }
 flate2 = { workspace = true }
 hex = { workspace = true }
+http = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
 ic-certification = { workspace = true }
 ic-management-canister-types = { workspace = true }
 ic-transport-types = { workspace = true }

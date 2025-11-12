@@ -12,8 +12,9 @@ use crate::common::rest::{
 #[cfg(windows)]
 use crate::wsl_path;
 use crate::{
-    IngressStatusResult, PocketIcBuilder, PocketIcState, RejectResponse, StartServerParams, Time,
-    copy_dir, start_server,
+    IngressStatusResult, PocketIcBuilder, PocketIcState, RejectResponse, ServerTransport,
+    StartServerParams, Time, copy_dir, start_server, start_stdio_server,
+    transport::{PocketIcTransport, StdioProcess, TransportRequest},
 };
 use backoff::backoff::Backoff;
 use backoff::{ExponentialBackoff, ExponentialBackoffBuilder};
@@ -21,6 +22,8 @@ use candid::{
     Principal, decode_args, encode_args,
     utils::{ArgumentDecoder, ArgumentEncoder},
 };
+use http::StatusCode;
+use http::{HeaderValue, Method as HttpRequestMethod, header};
 use ic_certification::{Certificate, Label, LookupResult};
 use ic_management_canister_types::{
     CanisterId, CanisterIdRecord, CanisterInstallMode, CanisterLogRecord, CanisterSettings,
@@ -33,7 +36,7 @@ use ic_management_canister_types::{
 use ic_transport_types::Envelope;
 use ic_transport_types::EnvelopeContent::ReadState;
 use ic_transport_types::{ReadStateResponse, SubnetMetrics};
-use reqwest::{StatusCode, Url};
+use reqwest::Url;
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use slog::Level;
@@ -71,7 +74,7 @@ const INSTALL_CHUNKED_CODE_THRESHOLD: usize = 2_000_000; // 2 MB
 // in the IC protocol.
 const INSTALL_CODE_CHUNK_SIZE: usize = 1 << 20; // 1 MiB
 
-enum HttpMethod {
+enum RequestMethod {
     Get,
     Post,
 }
@@ -84,10 +87,12 @@ pub struct PocketIc {
     max_request_time_ms: Option<u64>,
     http_gateway: Option<HttpGatewayInfo>,
     server_url: Url,
-    reqwest_client: reqwest::Client,
+    transport: PocketIcTransport,
+    transport_mode: ServerTransport,
     // the instance should only be deleted when dropping this handle if this handle owns the instance
     owns_instance: bool,
     state_dir: Option<PocketIcState>,
+    stdio_process: Option<StdioProcess>,
     _log_guard: Option<WorkerGuard>,
 }
 
@@ -113,7 +118,7 @@ impl PocketIc {
         let test_driver_pid = std::process::id();
         let log_guard = setup_tracing(test_driver_pid);
 
-        let reqwest_client = reqwest::Client::new();
+        let transport = PocketIcTransport::network(reqwest::Client::new());
         debug!("instance_id={} Reusing existing instance.", instance_id);
 
         Self {
@@ -121,9 +126,11 @@ impl PocketIc {
             max_request_time_ms,
             http_gateway: None,
             server_url,
-            reqwest_client,
+            transport,
+            transport_mode: ServerTransport::Tcp,
             owns_instance: false,
             state_dir: None,
+            stdio_process: None,
             _log_guard: log_guard,
         }
     }
@@ -132,6 +139,7 @@ impl PocketIc {
         subnet_config_set: impl Into<ExtendedSubnetConfigSet>,
         server_url: Option<Url>,
         server_binary: Option<PathBuf>,
+        server_transport: ServerTransport,
         max_request_time_ms: Option<u64>,
         read_only_state_dir: Option<PathBuf>,
         mut state_dir: Option<PocketIcState>,
@@ -142,16 +150,48 @@ impl PocketIc {
         initial_time: Option<InitialTime>,
         http_gateway_config: Option<InstanceHttpGatewayConfig>,
     ) -> Self {
-        let server_url = if let Some(server_url) = server_url {
-            server_url
+        if server_url.is_some() && matches!(server_transport, ServerTransport::Stdio) {
+            panic!("Cannot provide a server URL when using stdio transport");
+        }
+        let effective_transport = if server_url.is_some() {
+            ServerTransport::Tcp
         } else {
-            let (_, server_url) = start_server(StartServerParams {
-                server_binary,
-                reuse: true,
-                ttl: None,
-            })
-            .await;
-            server_url
+            server_transport
+        };
+
+        let (transport, server_url, stdio_process) = if let Some(server_url) = server_url {
+            (
+                PocketIcTransport::network(reqwest::Client::new()),
+                server_url,
+                None,
+            )
+        } else {
+            match server_transport {
+                ServerTransport::Tcp => {
+                    let (_, server_url) = start_server(StartServerParams {
+                        server_binary: server_binary.clone(),
+                        reuse: true,
+                        transport: ServerTransport::Tcp,
+                        ttl: None,
+                    })
+                    .await;
+                    (
+                        PocketIcTransport::network(reqwest::Client::new()),
+                        server_url,
+                        None,
+                    )
+                }
+                ServerTransport::Stdio => {
+                    let (transport, server_url, process) = start_stdio_server(StartServerParams {
+                        server_binary: server_binary.clone(),
+                        reuse: false,
+                        transport: ServerTransport::Stdio,
+                        ttl: None,
+                    })
+                    .await;
+                    (transport, server_url, Some(process))
+                }
+            }
         };
 
         let subnet_config_set: ExtendedSubnetConfigSet = subnet_config_set.into();
@@ -199,15 +239,16 @@ impl PocketIc {
         let test_driver_pid = std::process::id();
         let log_guard = setup_tracing(test_driver_pid);
 
-        let reqwest_client = reqwest::Client::new();
-        let (instance_id, http_gateway_info) = match reqwest_client
-            .post(server_url.join("instances").unwrap())
-            .json(&instance_config)
-            .send()
+        let create_instance_url = server_url.join("instances").unwrap();
+        let request = TransportRequest::new(HttpRequestMethod::POST, create_instance_url)
+            .with_json_body(&instance_config);
+        let response = transport
+            .clone()
+            .send(request)
             .await
-            .expect("Failed to get result")
+            .expect("Failed to create PocketIC instance");
+        let (instance_id, http_gateway_info) = match response
             .json::<CreateInstanceResponse>()
-            .await
             .expect("Could not parse response for create instance request")
         {
             CreateInstanceResponse::Created {
@@ -224,9 +265,11 @@ impl PocketIc {
             max_request_time_ms,
             http_gateway: http_gateway_info,
             server_url,
-            reqwest_client,
+            transport,
+            transport_mode: effective_transport,
             owns_instance: true,
             state_dir,
+            stdio_process,
             _log_guard: log_guard,
         }
     }
@@ -254,20 +297,23 @@ impl PocketIc {
     /// Upload and store a binary blob to the PocketIC server.
     #[instrument(ret(Display), skip(self, blob), fields(instance_id=self.instance_id, blob_len = %blob.len(), compression = ?compression))]
     pub async fn upload_blob(&self, blob: Vec<u8>, compression: BlobCompression) -> BlobId {
-        let reqwest_client = &self.reqwest_client;
-        let mut request = reqwest_client
-            .post(self.server_url.join("blobstore/").unwrap())
-            .body(blob);
+        let mut request = TransportRequest::new(
+            HttpRequestMethod::POST,
+            self.server_url.join("blobstore/").unwrap(),
+        )
+        .with_body(blob);
         if compression == BlobCompression::Gzip {
-            request = request.header(reqwest::header::CONTENT_ENCODING, "gzip");
+            request
+                .headers
+                .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
         }
-        let blob_id = request
-            .send()
+        let response = self
+            .transport
+            .clone()
+            .send(request)
             .await
-            .expect("Failed to get response")
-            .text()
-            .await
-            .expect("Failed to get text");
+            .expect("Failed to get response");
+        let blob_id = response.text().expect("Failed to decode blob id text");
 
         let hash_vec = hex::decode(blob_id).expect("Failed to decode hex");
         BlobId(hash_vec)
@@ -339,19 +385,20 @@ impl PocketIc {
         root_pubkey: Vec<u8>,
     ) -> Result<(), String> {
         let url = self.server_url.join("verify_signature").unwrap();
-        reqwest::Client::new()
-            .post(url)
-            .json(&RawVerifyCanisterSigArg {
+        let request = TransportRequest::new(HttpRequestMethod::POST, url).with_json_body(
+            &RawVerifyCanisterSigArg {
                 msg,
                 sig,
                 pubkey,
                 root_pubkey,
-            })
-            .send()
+            },
+        );
+        self.transport
+            .clone()
+            .send(request)
             .await
             .expect("Failed to get result")
-            .json()
-            .await
+            .json::<Result<(), String>>()
             .expect("Failed to get json")
     }
 
@@ -471,6 +518,9 @@ impl PocketIc {
         domains: Option<Vec<String>>,
         https_config: Option<HttpsConfig>,
     ) -> Url {
+        if matches!(self.transport_mode, ServerTransport::Stdio) {
+            panic!("HTTP gateways are unavailable when PocketIC runs over stdio transport");
+        }
         let endpoint = self.server_url.join("http_gateway").unwrap();
         let http_gateway_config = HttpGatewayConfig {
             ip_addr,
@@ -479,15 +529,15 @@ impl PocketIc {
             domains: domains.clone(),
             https_config: https_config.clone(),
         };
+        let request = TransportRequest::new(HttpRequestMethod::POST, endpoint)
+            .with_json_body(&http_gateway_config);
         let res = self
-            .reqwest_client
-            .post(endpoint)
-            .json(&http_gateway_config)
-            .send()
+            .transport
+            .clone()
+            .send(request)
             .await
             .expect("HTTP failure")
             .json::<CreateHttpGatewayResponse>()
-            .await
             .expect("Could not parse response for create HTTP gateway request");
         match res {
             CreateHttpGatewayResponse::Created(info) => {
@@ -517,19 +567,20 @@ impl PocketIc {
     }
 
     async fn stop_http_gateway(&mut self) {
+        if matches!(self.transport_mode, ServerTransport::Stdio) {
+            return;
+        }
         if let Some(info) = self.http_gateway.take() {
             let stop_http_gateway_url = self
                 .server_url
                 .join(&format!("http_gateway/{}/stop", info.instance_id))
                 .unwrap();
-            self.reqwest_client
-                .post(stop_http_gateway_url)
-                .send()
+            let request = TransportRequest::new(HttpRequestMethod::POST, stop_http_gateway_url);
+            self.transport
+                .clone()
+                .send(request)
                 .await
-                .unwrap()
-                .json::<()>()
-                .await
-                .expect("Could not parse response for stop HTTP gateway request");
+                .expect("Failed to stop HTTP gateway");
         }
     }
 
@@ -1456,16 +1507,22 @@ impl PocketIc {
         envelope.serialize(&mut serializer).unwrap();
 
         let endpoint = format!("api/v2/subnet/{}/read_state", subnet_id.to_text());
+        let mut request = TransportRequest::new(
+            HttpRequestMethod::POST,
+            self.instance_url().join(&endpoint).unwrap(),
+        )
+        .with_body(serialized_bytes);
+        request.headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/cbor"),
+        );
         let resp = self
-            .reqwest_client
-            .post(self.instance_url().join(&endpoint).unwrap())
-            .header(reqwest::header::CONTENT_TYPE, "application/cbor")
-            .body(serialized_bytes)
-            .send()
+            .transport
+            .clone()
+            .send(request)
             .await
-            .unwrap();
-        let read_state_response: ReadStateResponse =
-            serde_cbor::from_slice(&resp.bytes().await.unwrap()).ok()?;
+            .expect("Failed to fetch subnet metrics");
+        let read_state_response: ReadStateResponse = serde_cbor::from_slice(resp.bytes()).ok()?;
         let cert: Certificate = serde_cbor::from_slice(&read_state_response.certificate).unwrap();
 
         let metrics = match cert.tree.lookup_path(path) {
@@ -1483,22 +1540,27 @@ impl PocketIc {
 
     pub(crate) async fn do_drop(&mut self) {
         if self.owns_instance {
-            self.reqwest_client
-                .delete(self.instance_url())
-                .send()
+            let request = TransportRequest::new(HttpRequestMethod::DELETE, self.instance_url());
+            let _ = self
+                .transport
+                .clone()
+                .send(request)
                 .await
-                .expect("Failed to send delete request");
+                .map_err(|e| warn!("Failed to delete PocketIC instance: {e}"));
         } else {
             self.stop_http_gateway().await;
+        }
+        if let Some(process) = self.stdio_process.take() {
+            process.shutdown().await;
         }
     }
 
     async fn get<T: DeserializeOwned>(&self, endpoint: &str) -> T {
-        self.request(HttpMethod::Get, endpoint, ()).await
+        self.request(RequestMethod::Get, endpoint, ()).await
     }
 
     async fn post<T: DeserializeOwned, B: Serialize>(&self, endpoint: &str, body: B) -> T {
-        self.request(HttpMethod::Post, endpoint, body).await
+        self.request(RequestMethod::Post, endpoint, body).await
     }
 
     async fn try_post<T: DeserializeOwned, B: Serialize>(
@@ -1506,12 +1568,12 @@ impl PocketIc {
         endpoint: &str,
         body: B,
     ) -> Result<T, (StatusCode, String)> {
-        self.try_request(HttpMethod::Post, endpoint, body).await
+        self.try_request(RequestMethod::Post, endpoint, body).await
     }
 
     async fn request<T: DeserializeOwned, B: Serialize>(
         &self,
-        http_method: HttpMethod,
+        http_method: RequestMethod,
         endpoint: &str,
         body: B,
     ) -> T {
@@ -1520,22 +1582,32 @@ impl PocketIc {
 
     async fn try_request<T: DeserializeOwned, B: Serialize>(
         &self,
-        http_method: HttpMethod,
+        http_method: RequestMethod,
         endpoint: &str,
         body: B,
     ) -> Result<T, (StatusCode, String)> {
         // we may have to try several times if the instance is busy
         let start = std::time::SystemTime::now();
         loop {
-            let reqwest_client = &self.reqwest_client;
             let url = self.instance_url().join(endpoint).unwrap();
-            let builder = match http_method {
-                HttpMethod::Get => reqwest_client.get(url),
-                HttpMethod::Post => reqwest_client.post(url).json(&body),
-            };
-            let result = builder.send().await.expect("HTTP failure");
+            let mut request = TransportRequest::new(
+                match http_method {
+                    RequestMethod::Get => HttpRequestMethod::GET,
+                    RequestMethod::Post => HttpRequestMethod::POST,
+                },
+                url,
+            );
+            if matches!(http_method, RequestMethod::Post) {
+                request = request.with_json_body(&body);
+            }
+            let result = self
+                .transport
+                .clone()
+                .send(request)
+                .await
+                .expect("HTTP failure");
             let status = result.status();
-            match ApiResponse::<_>::from_response(result).await {
+            match ApiResponse::<_>::from_response(&result) {
                 ApiResponse::Success(t) => break Ok(t),
                 ApiResponse::Error { message } => break Err((status, message)),
                 ApiResponse::Busy { state_label, op_id } => {
@@ -1551,34 +1623,35 @@ impl PocketIc {
                         self.instance_id, state_label, op_id
                     );
                     let cleanup = || {
-                        tokio::spawn(
-                            reqwest_client
-                                .delete(
-                                    self.server_url
-                                        .join(&format!("/prune_graph/{state_label}/{op_id}"))
-                                        .unwrap(),
-                                )
-                                .send(),
-                        );
+                        let url = self
+                            .server_url
+                            .join(&format!("/prune_graph/{state_label}/{op_id}"))
+                            .unwrap();
+                        let transport = self.transport.clone();
+                        tokio::spawn(async move {
+                            let _ = transport
+                                .send(TransportRequest::new(HttpRequestMethod::DELETE, url))
+                                .await;
+                        });
                     };
                     loop {
                         std::thread::sleep(Duration::from_millis(POLLING_PERIOD_MS));
-                        let result = reqwest_client
-                            .get(
-                                self.server_url
-                                    .join(&format!("/read_graph/{state_label}/{op_id}"))
-                                    .unwrap(),
-                            )
-                            .send()
+                        let poll_url = self
+                            .server_url
+                            .join(&format!("/read_graph/{state_label}/{op_id}"))
+                            .unwrap();
+                        let result = self
+                            .transport
+                            .clone()
+                            .send(TransportRequest::new(HttpRequestMethod::GET, poll_url))
                             .await
                             .expect("HTTP failure");
-                        if result.status() == reqwest::StatusCode::NOT_FOUND {
-                            let message =
-                                String::from_utf8(result.bytes().await.unwrap().to_vec()).unwrap();
+                        if result.status() == StatusCode::NOT_FOUND {
+                            let message = String::from_utf8(result.bytes().to_vec()).unwrap();
                             debug!("Polling has not succeeded yet: {}", message);
                         } else {
                             let status = result.status();
-                            match ApiResponse::<_>::from_response(result).await {
+                            match ApiResponse::<_>::from_response(&result) {
                                 ApiResponse::Error { message } => {
                                     cleanup();
                                     return Err((status, message));

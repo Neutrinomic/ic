@@ -10,7 +10,7 @@ use ic_transport_types::Envelope;
 use ic_transport_types::EnvelopeContent::{Call, ReadState};
 use pocket_ic::{
     DefaultEffectiveCanisterIdError, ErrorCode, IngressStatusResult, PocketIc, PocketIcBuilder,
-    PocketIcState, RejectCode, StartServerParams, Time,
+    PocketIcState, RejectCode, ServerTransport, StartServerParams, Time,
     common::rest::{
         AutoProgressConfig, BlobCompression, CanisterHttpReply, CanisterHttpResponse,
         CreateInstanceResponse, HttpGatewayDetails, HttpsConfig, IcpFeatures, IcpFeaturesConfig,
@@ -2851,6 +2851,7 @@ async fn with_http_gateway_config_and_cleanup_works() {
         server_binary: None,
         reuse: false,
         ttl: None,
+        transport: ServerTransport::Tcp,
     };
     let (_child, server_url) = start_server(server_params).await;
 
@@ -2937,6 +2938,7 @@ async fn with_http_gateway_config_invalid_instance_config() {
         server_binary: None,
         reuse: false,
         ttl: None,
+        transport: ServerTransport::Tcp,
     };
     let (_child, server_url) = start_server(server_params).await;
 
@@ -2981,6 +2983,7 @@ async fn with_http_gateway_config_invalid_gateway_port() {
         server_binary: None,
         reuse: false,
         ttl: None,
+        transport: ServerTransport::Tcp,
     };
     let (_child, server_url) = start_server(server_params).await;
 
@@ -3047,6 +3050,7 @@ async fn with_http_gateway_config_invalid_gateway_https_config() {
         server_binary: None,
         reuse: false,
         ttl: None,
+        transport: ServerTransport::Tcp,
     };
     let (_child, server_url) = start_server(server_params).await;
 

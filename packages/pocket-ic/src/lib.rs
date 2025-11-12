@@ -53,6 +53,8 @@
 /// ```
 /// For more information, see the [README](https://crates.io/crates/pocket-ic).
 ///
+mod transport;
+
 use crate::{
     common::rest::{
         AutoProgressConfig, BlobCompression, BlobId, CanisterHttpRequest, ExtendedSubnetConfigSet,
@@ -61,6 +63,7 @@ use crate::{
         SubnetKind, SubnetSpec, Topology,
     },
     nonblocking::PocketIc as PocketIcAsync,
+    transport::{PocketIcTransport, StdioProcess, into_stdio_transport},
 };
 use candid::{
     Principal, decode_args, encode_args,
@@ -92,6 +95,7 @@ use std::{
 use strum_macros::EnumIter;
 use tempfile::{NamedTempFile, TempDir};
 use thiserror::Error;
+use tokio::process::Command as TokioCommand;
 use tokio::runtime::Runtime;
 use tracing::{instrument, warn};
 #[cfg(windows)]
@@ -112,6 +116,21 @@ pub const LATEST_SERVER_VERSION: &str = "10.0.0";
 const DEFAULT_MAX_REQUEST_TIME_MS: u64 = 300_000;
 
 const LOCALHOST: &str = "127.0.0.1";
+
+/// Transport used to communicate with the PocketIC server process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServerTransport {
+    /// Communicate with the server over TCP (default).
+    Tcp,
+    /// Communicate with the server over stdin/stdout pipes without binding sockets.
+    Stdio,
+}
+
+impl Default for ServerTransport {
+    fn default() -> Self {
+        ServerTransport::Tcp
+    }
+}
 
 enum PocketIcStateKind {
     /// A persistent state dir managed by the user.
@@ -163,6 +182,7 @@ pub struct PocketIcBuilder {
     http_gateway_config: Option<InstanceHttpGatewayConfig>,
     server_binary: Option<PathBuf>,
     server_url: Option<Url>,
+    server_transport: ServerTransport,
     max_request_time_ms: Option<u64>,
     read_only_state_dir: Option<PathBuf>,
     state_dir: Option<PocketIcState>,
@@ -181,6 +201,7 @@ impl PocketIcBuilder {
             http_gateway_config: None,
             server_binary: None,
             server_url: None,
+            server_transport: ServerTransport::Tcp,
             max_request_time_ms: Some(DEFAULT_MAX_REQUEST_TIME_MS),
             read_only_state_dir: None,
             state_dir: None,
@@ -203,6 +224,7 @@ impl PocketIcBuilder {
             self.config.unwrap_or_default(),
             self.server_url,
             self.server_binary,
+            self.server_transport,
             self.max_request_time_ms,
             self.read_only_state_dir,
             self.state_dir,
@@ -220,6 +242,7 @@ impl PocketIcBuilder {
             self.config.unwrap_or_default(),
             self.server_url,
             self.server_binary,
+            self.server_transport,
             self.max_request_time_ms,
             self.read_only_state_dir,
             self.state_dir,
@@ -242,6 +265,13 @@ impl PocketIcBuilder {
     /// Use an already running PocketIC server.
     pub fn with_server_url(mut self, server_url: Url) -> Self {
         self.server_url = Some(server_url);
+        self
+    }
+
+    /// Communicate with the PocketIC server over stdin/stdout instead of binding TCP ports.
+    /// HTTP gateways are unavailable in this mode.
+    pub fn with_stdio_transport(mut self) -> Self {
+        self.server_transport = ServerTransport::Stdio;
         self
     }
 
@@ -576,6 +606,7 @@ impl PocketIc {
         subnet_config_set: impl Into<ExtendedSubnetConfigSet>,
         server_url: Option<Url>,
         server_binary: Option<PathBuf>,
+        server_transport: ServerTransport,
         max_request_time_ms: Option<u64>,
         read_only_state_dir: Option<PathBuf>,
         state_dir: Option<PocketIcState>,
@@ -601,6 +632,7 @@ impl PocketIc {
                 subnet_config_set,
                 server_url,
                 server_binary,
+                server_transport,
                 max_request_time_ms,
                 read_only_state_dir,
                 state_dir,
@@ -1920,6 +1952,8 @@ pub struct StartServerParams {
     pub server_binary: Option<PathBuf>,
     /// Reuse an existing PocketIC server spawned by this process.
     pub reuse: bool,
+    /// Transport to use when starting a new server.
+    pub transport: ServerTransport,
     /// TTL for the PocketIC server.
     /// The server stops if no request has been received during its TTL
     /// and if there are no more pending requests.
@@ -1929,14 +1963,12 @@ pub struct StartServerParams {
     pub ttl: Option<Duration>,
 }
 
-/// Attempt to start a new PocketIC server.
-pub async fn start_server(params: StartServerParams) -> (Child, Url) {
+async fn resolve_server_binary(server_binary: Option<PathBuf>) -> PathBuf {
     let default_bin_dir =
         std::env::temp_dir().join(format!("{POCKET_IC_SERVER_NAME}-{LATEST_SERVER_VERSION}"));
     let default_bin_path = default_bin_dir.join("pocket-ic");
-    let bin_path_provided =
-        params.server_binary.is_some() || std::env::var_os("POCKET_IC_BIN").is_some();
-    let mut bin_path: PathBuf = params.server_binary.unwrap_or_else(|| {
+    let bin_path_provided = server_binary.is_some() || std::env::var_os("POCKET_IC_BIN").is_some();
+    let mut bin_path: PathBuf = server_binary.unwrap_or_else(|| {
         std::env::var_os("POCKET_IC_BIN")
             .unwrap_or_else(|| default_bin_path.clone().into())
             .into()
@@ -2004,6 +2036,17 @@ pub async fn start_server(params: StartServerParams) -> (Child, Url) {
         }
     }
 
+    bin_path
+}
+
+/// Attempt to start a new PocketIC server over TCP.
+pub async fn start_server(mut params: StartServerParams) -> (Child, Url) {
+    assert!(
+        matches!(params.transport, ServerTransport::Tcp),
+        "start_server only supports the TCP transport"
+    );
+    let bin_path = resolve_server_binary(params.server_binary.take()).await;
+
     let port_file_path = if params.reuse {
         // We use the test driver's process ID to share the PocketIC server between multiple tests
         // launched by the same test driver.
@@ -2057,6 +2100,45 @@ pub async fn start_server(params: StartServerParams) -> (Child, Url) {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// Start a PocketIC server that serves requests exclusively over stdin/stdout.
+pub(crate) async fn start_stdio_server(
+    mut params: StartServerParams,
+) -> (PocketIcTransport, Url, StdioProcess) {
+    assert!(
+        matches!(params.transport, ServerTransport::Stdio),
+        "start_stdio_server must be used with the stdio transport"
+    );
+    if params.reuse {
+        panic!("stdio transport does not support reusing an existing server process");
+    }
+    if let Ok(mute_server) = std::env::var("POCKET_IC_MUTE_SERVER")
+        && !mute_server.is_empty()
+    {
+        panic!(
+            "POCKET_IC_MUTE_SERVER cannot be combined with stdio transport because stdout is used for API traffic"
+        );
+    }
+
+    let bin_path = resolve_server_binary(params.server_binary.take()).await;
+    let mut cmd = TokioCommand::new(&bin_path);
+    if let Some(ttl) = params.ttl {
+        cmd.arg("--ttl").arg(ttl.as_secs().to_string());
+    }
+    cmd.arg("--stdio");
+    cmd.stdin(std::process::Stdio::piped());
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::inherit());
+
+    let child = cmd
+        .spawn()
+        .unwrap_or_else(|_| panic!("Failed to start PocketIC binary ({})", bin_path.display()));
+    let (transport, process) = into_stdio_transport(child)
+        .await
+        .expect("Failed to establish stdio transport to PocketIC server");
+    let server_url = Url::parse("http://pocket-ic-stdio/").unwrap();
+    (transport, server_url, process)
 }
 
 #[derive(Error, Debug)]
